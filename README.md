@@ -1,14 +1,14 @@
 # xmip-core-contract-edi-edifact
 
-The UN/EDIFACT content contract, a technology of
+The UN/EDIFACT (United Nations rules for Electronic Data Interchange for
+Administration, Commerce and Transport) content contract, a technology of
 [xmip-core-contract](https://github.com/xmip-io/xmip-core-contract).
 
 Two claims. **Well-formedness is a given**: a sound interchange by ISO 9735,
 service characters and release honored, `UNB`/`UNZ`, `UNH`/`UNT` and
-`UNG`/`UNE` paired with matching references and counts. **Conformance is a given
-once the contract is named**: a Receive or Send Location that refers to this
-contract with a message type bound, `ORDERS` or `ORDERS:D:96A`, has every
-message's `UNH` held to it.
+`UNG`/`UNE` paired with matching references and counts. **Conformance once
+a message type is bound**, `ORDERS` or `ORDERS:D:96A`: every message's
+`UNH` is held to it.
 
 An interchange is read by the Foundation's one segment walk
 ([xmip-core-message](https://github.com/xmip-io/xmip-core-message)'s
@@ -27,31 +27,16 @@ interchange whole into the segments it checks, and the `edi` path technology
 cuts only the segment it reads and walks the rest uncut, so a malformed
 interchange is refused in the same words by both.
 
-The claims are this crate's when it is called, and the System Tests call it.
-A node holding a Location's Streams to it is
-[decided, not built](../../../../../doc/architecture/estate-map.md#arrival-validation): a node refuses to start a
-Location that names a contract until it does.
-
-Every EDIFACT directory is a version of this one technology and lives here; the
-segment tables that hold a message to its directory's structure are the next
-layer in this repository.
+Every EDIFACT directory is a version of this one technology and lives here.
+The segment tables that would hold a message to its directory's structure
+are not built.
 
 ## The declaration
 
-What a Location naming this contract is configured with is two `const`s in
-its `declaration` module, `src/declaration.rs`, beside the code, which its
-`ContractFactory` reads (ADR-0064, amendment 2026-11-26):
-`declaration::SETTINGS`, `reference`, the message type an interchange
-carries, and `NAME`, `edi-edifact`, the name a Validate step's `format`
-names it by. Built with its `declaration` feature alone
-(`--no-default-features --features declaration`), the crate is those and
-nothing more: its code and every crate the code is built on are behind the
-default feature. So the library the surfaces load can carry it without the
-code, for the language server and the desktop to suggest and check a
-Location's contract settings though no node in their process loaded the
-technology, once the gathering crate of open problem 48 links it.
-`test/Declaration.Test.ps1` in the estate holds that the declaration builds
-nothing the contract capability does not.
+`src/declaration.rs`: `SETTINGS`, `reference`, the message type an
+interchange carries, and `NAME`, `edi-edifact`, the word a Validate step's
+`format` names it by ([Adding a
+contract](../doc/adding-a-contract.md#the-declaration)).
 
 ## Verification
 
