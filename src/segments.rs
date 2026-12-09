@@ -70,7 +70,11 @@ impl<'a> Iterator for Segments<'a> {
                 // An interchange opens with its first segment (ISO 9735):
                 // what stands before it is read as that segment's tag.
                 if !self.opened && walked.offset > 0 {
-                    let head = &self.body[..walked.offset + walked.tag.len()];
+                    let head = walked
+                        .offset
+                        .checked_add(walked.tag.len())
+                        .and_then(|end| self.body.get(..end))
+                        .unwrap_or_default();
                     let refused = format!("{head:?} is not a segment tag");
                     return Err(ValidationIssue::malformed(refused));
                 }
@@ -103,9 +107,14 @@ impl<'a> Lying<'a> {
         body: &'a str,
         delimiters: Delimiters,
     ) -> Result<Self, ValidationIssue> {
+        let text = walked
+            .offset
+            .checked_add(walked.bytes.len())
+            .and_then(|end| body.get(walked.offset..end))
+            .ok_or_else(|| ValidationIssue::malformed("a segment lies outside the interchange"))?;
         let mut lying = Self {
             tag: Cow::Borrowed(""),
-            text: &body[walked.offset..walked.offset + walked.bytes.len()],
+            text,
             walked,
             delimiters,
         };
@@ -153,14 +162,18 @@ impl<'a> Lying<'a> {
     }
 
     /// What `piece` of this segment holds, every release taken out: a
-    /// component no release stands in is borrowed whole from the text.
+    /// component no release stands in is borrowed whole from the text. The
+    /// walk cuts its pieces out of this segment at ASCII service
+    /// characters, so each lies within it on a character.
     fn value(&self, piece: Piece) -> Cow<'a, str> {
         let text: &'a str = self.text;
         if piece.released {
-            let unreleased = self.delimiters.unreleased(&self.walked.bytes[piece.at]);
-            Cow::Owned(String::from_utf8_lossy_owned(unreleased))
+            let held = self.walked.bytes.get(piece.at).unwrap_or_default();
+            Cow::Owned(String::from_utf8_lossy_owned(
+                self.delimiters.unreleased(held),
+            ))
         } else {
-            Cow::Borrowed(&text[piece.at])
+            Cow::Borrowed(text.get(piece.at).unwrap_or_default())
         }
     }
 }

@@ -47,7 +47,9 @@ impl Interchange {
             .map_err(|refused| ValidationIssue::malformed(refused.reason))?;
         // The UNA is ASCII, as the shape holds it, so the body starts on a
         // character of the text.
-        let (una, body) = text.split_at(advice.una.map_or(0, <[u8]>::len));
+        let (una, body) = text
+            .split_at_checked(advice.una.map_or(0, <[u8]>::len))
+            .ok_or_else(|| ValidationIssue::malformed("the UNA does not end on a character"))?;
         let una = Some(una).filter(|una| !una.is_empty());
         Ok(Segments::new(una, advice.delimiters, body))
     }
@@ -99,7 +101,7 @@ impl Interchange {
         let [component, data, terminator] = [d.composite, d.element, d.terminator].map(char::from);
         let release = d.release.map(char::from);
         let mut text = self.advice.clone().unwrap_or_default();
-        for (number, segment) in self.segments.iter().enumerate() {
+        for (segment, number) in self.segments.iter().zip(1_usize..) {
             text.push_str(&segment.tag);
             for element in &segment.elements {
                 text.push(data);
@@ -114,8 +116,7 @@ impl Interchange {
                                 return Err(ContractError::new(format!(
                                     "segment {} ({}) holds {value:?}, which carries a \
                                      service character, and the UNA advises no release character",
-                                    number + 1,
-                                    segment.tag
+                                    number, segment.tag
                                 )));
                             };
                             text.push(release);
@@ -134,48 +135,57 @@ impl Interchange {
         self.segments
             .iter()
             .filter(|s| s.tag == "UNH")
-            .enumerate()
-            .map(|(i, s)| (i + 1, s))
+            .zip(1..)
+            .map(|(s, number)| (number, s))
     }
 
     /// Every departure of the service segments from ISO 9735.
     #[must_use]
     pub fn soundness(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        let first = &self.segments[0];
+        let closing = (self.segments.len().checked_sub(1))
+            .and_then(|end| Some((end, self.segments.get(end)?)));
+        let (Some(first), Some((end, last))) = (self.segments.first(), closing) else {
+            // A read interchange holds a segment at least: the walk refuses
+            // one that holds none.
+            return issues;
+        };
         if first.tag != "UNB" {
             issues.push(self.envelope("the interchange does not open with UNB", 0));
         }
-        let last = self.segments.len() - 1;
-        if self.segments[last].tag != "UNZ" {
-            issues.push(self.envelope("the interchange does not close with UNZ", last));
+        if last.tag != "UNZ" {
+            issues.push(self.envelope("the interchange does not close with UNZ", end));
         }
         // Each open message and group: where it opened and its reference,
         // borrowed from its header; a group with the messages before it.
         let mut open_message: Option<(usize, &str)> = None;
         let mut open_group: Option<(usize, &str, usize)> = None;
-        let mut messages = 0;
+        let mut messages = 0_usize;
         for (n, segment) in self.segments.iter().enumerate() {
             match segment.tag.as_str() {
                 "UNH" => {
                     if let Some((start, _)) = open_message {
-                        let message =
-                            format!("UNH inside the message opened at segment {}", start + 1);
+                        let message = format!(
+                            "UNH inside the message opened at segment {}",
+                            start.saturating_add(1)
+                        );
                         issues.push(self.envelope(message, n));
                     }
                     open_message = Some((n, segment.simple(1)));
-                    messages += 1;
+                    messages = messages.saturating_add(1);
                 }
                 "UNT" => match open_message.take() {
                     Some((start, reference)) => {
-                        self.closing_message(segment, n, n - start + 1, reference, &mut issues);
+                        // The UNH and the UNT counted, and what lies between.
+                        let counted = n.saturating_sub(start).saturating_add(1);
+                        self.closing_message(segment, n, counted, reference, &mut issues);
                     }
                     None => issues.push(self.envelope("UNT with no message open", n)),
                 },
                 "UNG" => open_group = Some((n, segment.simple(5), messages)),
                 "UNE" => match open_group.take() {
                     Some((_, reference, before)) => {
-                        let in_group = messages - before;
+                        let in_group = messages.saturating_sub(before);
                         if segment.simple(1).parse::<usize>().ok() != Some(in_group) {
                             let message = format!(
                                 "UNE counts {} messages, the group has {in_group}",
@@ -246,7 +256,11 @@ impl Interchange {
 
     /// A service-segment departure, `message`, placed at segment `n`.
     fn envelope(&self, message: impl Into<String>, n: usize) -> ValidationIssue {
-        let at = format!("segment {} ({})", n + 1, self.segments[n].tag);
+        let tag = self
+            .segments
+            .get(n)
+            .map_or("", |segment| segment.tag.as_str());
+        let at = format!("segment {} ({tag})", n.saturating_add(1));
         ValidationIssue::at("envelope", message, at)
     }
 }
