@@ -309,14 +309,8 @@ LIN+1++X001:SA'QTY+21:2'UNS+S'CNT+2:1'UNT+9+1'UNZ+1+REF001'";
     #[test]
     fn edi_edifact_declares_its_settings_and_reads_through_them() {
         use declaration::SETTINGS;
-        use xcore::settings::Applies;
-        assert!(SETTINGS.problems().is_empty(), "{:?}", SETTINGS.problems());
-        let given = |name: &str, value: &str| {
-            (
-                name.to_string(),
-                xcore::settings::Given::Text(value.to_string()),
-            )
-        };
+        use xcore::settings::{Applies, given};
+        SETTINGS.assert_sound();
         assert!(EdifactFactory.open(Applies::Both, &[]).is_ok(), "bare");
         let bound = EdifactFactory
             .open(Applies::Receive, &[given("reference", "ORDERS:D:96A")])
