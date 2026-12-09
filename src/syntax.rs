@@ -17,7 +17,7 @@
 //! all, else `envelope` for a service-segment departure; its `path` is
 //! `segment N (TAG)`.
 
-use contract::ValidationIssue;
+use contract::{ContractError, ValidationIssue};
 // The segment is the capability's: EDIFACT and X12 read the same shape
 // (ADR-0044); the syntax that cuts it out of an interchange is this crate's.
 use contract::segment::Segment;
@@ -26,6 +26,7 @@ use message::segment::Delimiters;
 use crate::segments::Segments;
 
 /// A read interchange.
+#[derive(Debug)]
 pub struct Interchange {
     /// The `UNA` advice as it was written, where there was one.
     advice: Option<String>,
@@ -92,7 +93,7 @@ impl Interchange {
     /// # Errors
     /// A value carries a service character where the `UNA` advises no
     /// release character, so it cannot be written.
-    pub fn written(&self) -> Result<String, String> {
+    pub fn written(&self) -> Result<String, ContractError> {
         // Every service character is ASCII, as the shape reads the UNA.
         let d = self.delimiters;
         let [component, data, terminator] = [d.composite, d.element, d.terminator].map(char::from);
@@ -110,12 +111,12 @@ impl Interchange {
                         let service = [component, data, terminator].contains(&ch);
                         if service || Some(ch) == release {
                             let Some(release) = release else {
-                                return Err(format!(
+                                return Err(ContractError::new(format!(
                                     "segment {} ({}) holds {value:?}, which carries a \
                                      service character, and the UNA advises no release character",
                                     number + 1,
                                     segment.tag
-                                ));
+                                )));
                             };
                             text.push(release);
                         }
@@ -141,54 +142,37 @@ impl Interchange {
     #[must_use]
     pub fn soundness(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        let at = |n: usize| format!("segment {} ({})", n + 1, self.segments[n].tag);
-        let envelope = |message: &str, n: usize| ValidationIssue::at("envelope", message, at(n));
         let first = &self.segments[0];
         if first.tag != "UNB" {
-            issues.push(envelope("the interchange does not open with UNB", 0));
+            issues.push(self.envelope("the interchange does not open with UNB", 0));
         }
         let last = self.segments.len() - 1;
         if self.segments[last].tag != "UNZ" {
-            issues.push(envelope("the interchange does not close with UNZ", last));
+            issues.push(self.envelope("the interchange does not close with UNZ", last));
         }
-        let mut open_message: Option<(usize, String)> = None;
-        let mut open_group: Option<(usize, String, usize)> = None;
+        // Each open message and group: where it opened and its reference,
+        // borrowed from its header; a group with the messages before it.
+        let mut open_message: Option<(usize, &str)> = None;
+        let mut open_group: Option<(usize, &str, usize)> = None;
         let mut messages = 0;
         for (n, segment) in self.segments.iter().enumerate() {
             match segment.tag.as_str() {
                 "UNH" => {
-                    if let Some((start, _)) = &open_message {
-                        issues.push(envelope(
-                            &format!("UNH inside the message opened at segment {}", start + 1),
-                            n,
-                        ));
+                    if let Some((start, _)) = open_message {
+                        let message =
+                            format!("UNH inside the message opened at segment {}", start + 1);
+                        issues.push(self.envelope(message, n));
                     }
-                    open_message = Some((n, segment.simple(1).to_string()));
+                    open_message = Some((n, segment.simple(1)));
                     messages += 1;
                 }
                 "UNT" => match open_message.take() {
                     Some((start, reference)) => {
-                        let counted = n - start + 1;
-                        if segment.simple(1).parse::<usize>().ok() != Some(counted) {
-                            let message = format!(
-                                "UNT counts {} segments, the message has {counted}",
-                                segment.simple(1)
-                            );
-                            issues.push(envelope(&message, n));
-                        }
-                        if segment.simple(2) != reference {
-                            let message = format!(
-                                "UNT closes {}, the UNH opened {reference}",
-                                segment.simple(2)
-                            );
-                            issues.push(envelope(&message, n));
-                        }
+                        self.closing_message(segment, n, n - start + 1, reference, &mut issues);
                     }
-                    None => issues.push(envelope("UNT with no message open", n)),
+                    None => issues.push(self.envelope("UNT with no message open", n)),
                 },
-                "UNG" => {
-                    open_group = Some((n, segment.simple(5).to_string(), messages));
-                }
+                "UNG" => open_group = Some((n, segment.simple(5), messages)),
                 "UNE" => match open_group.take() {
                     Some((_, reference, before)) => {
                         let in_group = messages - before;
@@ -197,13 +181,14 @@ impl Interchange {
                                 "UNE counts {} messages, the group has {in_group}",
                                 segment.simple(1)
                             );
-                            issues.push(envelope(&message, n));
+                            issues.push(self.envelope(message, n));
                         }
                         if segment.simple(2) != reference {
-                            issues.push(envelope("UNE does not close the reference UNG opened", n));
+                            let message = "UNE does not close the reference UNG opened";
+                            issues.push(self.envelope(message, n));
                         }
                     }
-                    None => issues.push(envelope("UNE with no group open", n)),
+                    None => issues.push(self.envelope("UNE with no group open", n)),
                 },
                 "UNZ" => {
                     if segment.simple(1).parse::<usize>().ok() != Some(messages)
@@ -213,7 +198,7 @@ impl Interchange {
                             "UNZ counts {}, the interchange has {messages} messages",
                             segment.simple(1)
                         );
-                        issues.push(envelope(&message, n));
+                        issues.push(self.envelope(message, n));
                     }
                     if first.tag == "UNB" && segment.simple(2) != first.simple(5) {
                         let message = format!(
@@ -221,19 +206,48 @@ impl Interchange {
                             segment.simple(2),
                             first.simple(5)
                         );
-                        issues.push(envelope(&message, n));
+                        issues.push(self.envelope(message, n));
                     }
                 }
                 _ => {}
             }
         }
         if let Some((start, _)) = open_message {
-            issues.push(envelope("the message is never closed by UNT", start));
+            issues.push(self.envelope("the message is never closed by UNT", start));
         }
         if let Some((start, _, _)) = open_group {
-            issues.push(envelope("the group is never closed by UNE", start));
+            issues.push(self.envelope("the group is never closed by UNE", start));
         }
         issues
+    }
+
+    /// The `UNT` at segment `n` held to the message it closes: `counted`
+    /// segments, opened by a `UNH` whose reference is `reference`.
+    fn closing_message(
+        &self,
+        unt: &Segment,
+        n: usize,
+        counted: usize,
+        reference: &str,
+        issues: &mut Vec<ValidationIssue>,
+    ) {
+        if unt.simple(1).parse::<usize>().ok() != Some(counted) {
+            let message = format!(
+                "UNT counts {} segments, the message has {counted}",
+                unt.simple(1)
+            );
+            issues.push(self.envelope(message, n));
+        }
+        if unt.simple(2) != reference {
+            let message = format!("UNT closes {}, the UNH opened {reference}", unt.simple(2));
+            issues.push(self.envelope(message, n));
+        }
+    }
+
+    /// A service-segment departure, `message`, placed at segment `n`.
+    fn envelope(&self, message: impl Into<String>, n: usize) -> ValidationIssue {
+        let at = format!("segment {} ({})", n + 1, self.segments[n].tag);
+        ValidationIssue::at("envelope", message, at)
     }
 }
 
@@ -244,22 +258,29 @@ mod tests {
     #[test]
     fn an_interchange_is_written_back_as_it_was_read() {
         let text = "UNA:+.? 'UNB+UNOC:3+S+R'FTX+AAI+++a?+b?'c'UNZ+0+R'";
-        let mut read = Interchange::parse(text).expect("parses");
-        assert_eq!(read.written().expect("written"), text);
+        let mut read = Interchange::parse(text).expect("the interchange should parse");
+        assert_eq!(
+            read.written().expect("the interchange should be written"),
+            text
+        );
         read.segments_mut()[1].elements[3][0] = "x:y".to_string();
         assert_eq!(
-            read.written().expect("written"),
+            read.written().expect("the interchange should be written"),
             "UNA:+.? 'UNB+UNOC:3+S+R'FTX+AAI+++x?:y'UNZ+0+R'"
         );
-        let bare = Interchange::parse("UNB+UNOC:3+S+R'UNZ+0+R'").expect("parses");
-        assert_eq!(bare.written().expect("written"), "UNB+UNOC:3+S+R'UNZ+0+R'");
+        let bare =
+            Interchange::parse("UNB+UNOC:3+S+R'UNZ+0+R'").expect("the interchange should parse");
+        assert_eq!(
+            bare.written().expect("the interchange should be written"),
+            "UNB+UNOC:3+S+R'UNZ+0+R'"
+        );
     }
 
     #[test]
     fn una_sets_the_service_characters_and_release_escapes() {
         let text =
             "UNA|^,! ~UNB^UNOC|3^S^R^260907|1345^REF~FTX^AAI^^^Price is 5!^ per unit~UNZ^0^REF~";
-        let read = Interchange::parse(text).expect("parses");
+        let read = Interchange::parse(text).expect("the interchange should parse");
         assert_eq!(read.segments()[1].simple(4), "Price is 5^ per unit");
         assert_eq!(read.segments()[0].element(1), ["UNOC", "3"]);
     }
@@ -269,21 +290,31 @@ mod tests {
     #[test]
     fn a_space_advised_as_the_release_character_is_none() {
         let text = "UNA:+.  'UNB+UNOC:3+S+R'FTX+AAI+++Why? Because'UNZ+0+R'";
-        let mut read = Interchange::parse(text).expect("parses");
+        let mut read = Interchange::parse(text).expect("the interchange should parse");
         assert_eq!(read.delimiters().release, None);
         // One reader of the UNA: the shape's, whatever reads the interchange.
-        let advised = edifact_shape::advice(text.as_bytes()).expect("advised");
+        let advised = edifact_shape::advice(text.as_bytes()).expect("the UNA should be read");
         assert_eq!(read.delimiters(), advised.delimiters);
         assert_eq!(read.segments()[1].simple(4), "Why? Because");
         assert_eq!(read.segments()[1].tag, "FTX");
-        assert_eq!(read.written().expect("written"), text);
+        assert_eq!(
+            read.written().expect("the interchange should be written"),
+            text
+        );
         // A space and a `?` in a value stay as they are, nothing released.
         read.segments_mut()[1].elements[3][0] = "a b?".to_string();
-        assert!(read.written().expect("written").contains("FTX+AAI+++a b?'"));
+        assert!(
+            read.written()
+                .expect("the interchange should be written")
+                .contains("FTX+AAI+++a b?'")
+        );
         // A value holding a service character cannot be written.
         for held in ["a+b", "a:b", "a'b"] {
             read.segments_mut()[1].elements[3][0] = held.to_string();
-            let refused = read.written().expect_err("no release character");
+            let refused = read
+                .written()
+                .expect_err("a service character should not be written unreleased")
+                .message;
             assert!(refused.contains("segment 2 (FTX)"), "{refused}");
             assert!(
                 refused.contains("advises no release character"),
@@ -291,7 +322,8 @@ mod tests {
             );
         }
         // With no release character, a `?` before the terminator ends nothing.
-        let ended = Interchange::parse("UNA:+.  'UNB+X?'UNZ+0+R'").expect("parses");
+        let ended =
+            Interchange::parse("UNA:+.  'UNB+X?'UNZ+0+R'").expect("the interchange should parse");
         assert_eq!(ended.segments()[0].simple(1), "X?");
         assert_eq!(ended.segments().len(), 2);
     }
@@ -300,7 +332,7 @@ mod tests {
     fn counts_and_references_are_checked() {
         let text =
             "UNB+UNOC:3+S+R+260907:1345+REF1'UNH+1+ORDERS:D:96A:UN'BGM+220'UNT+2+1'UNZ+2+REF9'";
-        let read = Interchange::parse(text).expect("parses");
+        let read = Interchange::parse(text).expect("the interchange should parse");
         let issues = read.soundness();
         let messages: Vec<&str> = issues.iter().map(|i| i.message.as_str()).collect();
         assert!(
@@ -329,19 +361,29 @@ mod tests {
     #[test]
     fn a_walk_yields_a_segment_at_a_time_and_cuts_one_only_when_asked() {
         let text = "UNA:+.? 'UNB+UNOC:3+S+R'\nFTX+AAI+++a?'b??:c?+d'UNZ+0+R'";
-        let mut walk = Interchange::walk(text).expect("advised");
+        let mut walk = Interchange::walk(text).expect("the UNA should be read");
         assert_eq!(walk.advice(), Some("UNA:+.? '"));
-        assert_eq!(walk.next().expect("one").expect("sound").tag(), "UNB");
-        let ftx = walk.next().expect("two").expect("sound");
+        let mut next = || {
+            walk.next()
+                .expect("a segment should be left")
+                .expect("the segment should be sound")
+        };
+        assert_eq!(next().tag(), "UNB");
+        let ftx = next();
         assert_eq!(ftx.tag(), "FTX");
         assert_eq!(ftx.segment().element(4), ["a'b?", "c+d"]);
-        assert_eq!(walk.next().expect("three").expect("sound").tag(), "UNZ");
+        assert_eq!(next().tag(), "UNZ");
         assert!(walk.next().is_none());
         // A released character in a tag is read as a segment is cut.
-        let released = Interchange::walk("U?NB+1'").expect("default").next();
-        assert_eq!(released.expect("one").expect("sound").tag(), "UNB");
+        let released = Interchange::walk("U?NB+1'")
+            .expect("the default characters should be in force")
+            .next();
+        let released = released
+            .expect("a segment should be there")
+            .expect("the segment should be sound");
+        assert_eq!(released.tag(), "UNB");
         // The tag's element ends the tag; what else it holds is not read.
-        let composite = Interchange::parse("UNH:1+X'").expect("parses");
+        let composite = Interchange::parse("UNH:1+X'").expect("the interchange should parse");
         assert_eq!(composite.segments()[0].tag, "UNH");
         assert_eq!(composite.segments()[0].element(1), ["X"]);
     }
@@ -351,7 +393,7 @@ mod tests {
         let refused = |text: &str| {
             Interchange::walk(text)
                 .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-                .expect_err("malformed")
+                .expect_err("the walk should refuse the text")
                 .message
         };
         assert_eq!(
@@ -380,14 +422,16 @@ mod tests {
             "a UNA with a service character outside ASCII"
         );
         // What lies past the segments taken is not read.
-        let mut walk = Interchange::walk("UNB+1'UNH+1'unz+1").expect("default");
-        assert!(walk.next().expect("one").is_ok());
-        assert!(walk.next().expect("two").is_ok());
-        assert!(walk.next().expect("three").is_err());
+        let default = "the default characters should be in force";
+        let left = "a segment should be left";
+        let mut walk = Interchange::walk("UNB+1'UNH+1'unz+1").expect(default);
+        assert!(walk.next().expect(left).is_ok());
+        assert!(walk.next().expect(left).is_ok());
+        assert!(walk.next().expect(left).is_err());
         assert!(walk.next().is_none(), "a walk ends where it refuses");
-        let mut walk = Interchange::walk("UNB+1'unz+1'UNZ+1'").expect("default");
-        assert!(walk.next().expect("one").is_ok());
-        assert!(walk.next().expect("two").is_err());
+        let mut walk = Interchange::walk("UNB+1'unz+1'UNZ+1'").expect(default);
+        assert!(walk.next().expect(left).is_ok());
+        assert!(walk.next().expect(left).is_err());
         assert!(walk.next().is_none(), "a walk ends where a tag is refused");
     }
 }
