@@ -1,4 +1,11 @@
 #![forbid(unsafe_code)]
+// A Party's bytes are read here: every offset, length and index is checked
+// and refused when it does not fit, never wrapped or a panic; the tests'
+// own made-up bytes are left to them.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! The UN/EDIFACT content contract — a technology of `xmip-core-contract`.
 //!
@@ -38,6 +45,8 @@ use contract::{
     Contract, ContractDescriptor, ContractError, ContractFactory, ContractId, ValidationIssue,
     ValidationResult,
 };
+#[cfg(feature = "default")]
+use std::borrow::Cow;
 #[cfg(feature = "default")]
 use stream::Stream;
 #[cfg(feature = "default")]
@@ -79,16 +88,20 @@ impl MessageType {
         }
     }
 
-    fn reference(&self) -> String {
+    /// `TYPE:VERSION:RELEASE`, or the type alone, borrowed when it is alone.
+    fn reference(&self) -> Cow<'_, str> {
         match (&self.version, &self.release) {
-            (Some(version), Some(release)) => format!("{}:{version}:{release}", self.name),
-            _ => self.name.clone(),
+            (Some(version), Some(release)) => {
+                Cow::Owned(format!("{}:{version}:{release}", self.name))
+            }
+            _ => Cow::Borrowed(&self.name),
         }
     }
 }
 
 /// The EDIFACT contract, bare or bound to a message type.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct Edifact {
     descriptor: ContractDescriptor,
     message_type: Option<MessageType>,
@@ -100,7 +113,7 @@ impl Edifact {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            descriptor: descriptor("edi-edifact"),
+            descriptor: descriptor("edi-edifact".to_string()),
             message_type: None,
         }
     }
@@ -109,7 +122,7 @@ impl Edifact {
     #[must_use]
     pub fn of(message_type: MessageType) -> Self {
         Self {
-            descriptor: descriptor(&format!("edi-edifact:{}", message_type.reference())),
+            descriptor: descriptor(format!("edi-edifact:{}", message_type.reference())),
             message_type: Some(message_type),
         }
     }
@@ -129,9 +142,9 @@ impl Default for Edifact {
 }
 
 #[cfg(feature = "default")]
-fn descriptor(id: &str) -> ContractDescriptor {
+fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
-        id: ContractId(id.to_string()),
+        id: ContractId(id),
         version: "1".to_string(),
         representation: "application/EDIFACT".to_string(),
     }
@@ -145,17 +158,12 @@ impl Contract for Edifact {
 
     fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
         if stream.media_type().is_some_and(|m| {
-            m.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("application/EDIFACT")
+            contract::media::essence(m).eq_ignore_ascii_case("application/EDIFACT")
         }) {
             return Ok(true);
         }
         let bytes = stream.load()?;
-        let head = &bytes[..bytes.len().min(3)];
-        Ok(head == b"UNA" || head == b"UNB")
+        Ok(bytes.starts_with(b"UNA") || bytes.starts_with(b"UNB"))
     }
 
     fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
@@ -177,7 +185,7 @@ impl Contract for Edifact {
                 if let Some(message) = mismatch(wanted, header) {
                     issues.push(ValidationIssue::new(
                         "message-type",
-                        &message,
+                        message,
                         Some(format!("message {ordinal}")),
                     ));
                 }
@@ -190,19 +198,23 @@ impl Contract for Edifact {
 /// Why a `UNH` is not the bound type, or `None` when it is.
 #[cfg(feature = "default")]
 fn mismatch(wanted: &MessageType, header: &Segment) -> Option<String> {
+    // The bound type is upper case, so a component is compared ignoring
+    // case and told upper-cased, as it was compared.
     let s009 = header.element(2);
-    let actual = |index: usize| s009.get(index).map_or_default(|c| c.to_ascii_uppercase());
-    if actual(0) != wanted.name {
-        return Some(format!("is {}, the contract is {}", actual(0), wanted.name));
+    let actual = |index: usize| s009.get(index).map_or_default(String::as_str);
+    let differs = |index: usize, wanted: &str| !actual(index).eq_ignore_ascii_case(wanted);
+    if differs(0, &wanted.name) {
+        let actual = actual(0).to_ascii_uppercase();
+        return Some(format!("is {actual}, the contract is {}", wanted.name));
     }
     if let (Some(version), Some(release)) = (&wanted.version, &wanted.release)
-        && (actual(1) != *version || actual(2) != *release)
+        && (differs(1, version) || differs(2, release))
     {
         return Some(format!(
             "is {} {}:{}, the contract is {}",
             wanted.name,
-            actual(1),
-            actual(2),
+            actual(1).to_ascii_uppercase(),
+            actual(2).to_ascii_uppercase(),
             wanted.reference()
         ));
     }
@@ -212,6 +224,7 @@ fn mismatch(wanted: &MessageType, header: &Segment) -> Option<String> {
 /// Loads the contract a Location names: an empty reference is the bare
 /// contract, anything else is a message type, `ORDERS` or `ORDERS:D:96A`.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct EdifactFactory;
 
 #[cfg(feature = "default")]
@@ -244,21 +257,35 @@ LIN+1++X001:SA'QTY+21:2'UNS+S'CNT+2:1'UNT+9+1'UNZ+1+REF001'";
 
     #[test]
     fn a_sound_interchange_holds_bare() {
-        let held = Edifact::new().validate(&stream(ORDERS)).expect("validates");
+        let held = Edifact::new()
+            .validate(&stream(ORDERS))
+            .expect("a Stream in memory should be judged");
         assert!(held.valid, "issues: {:?}", held.issues);
     }
 
     #[test]
     fn a_bound_type_holds_and_names_the_message_that_departs() {
-        let bound = Edifact::of(MessageType::parse("ORDERS:D:96A").expect("type"));
+        let bound =
+            Edifact::of(MessageType::parse("ORDERS:D:96A").expect("the message type should read"));
         assert_eq!(bound.descriptor().id.0, "edi-edifact:ORDERS:D:96A");
-        assert!(bound.validate(&stream(ORDERS)).expect("validates").valid);
-        let invoic = Edifact::of(MessageType::parse("INVOIC").expect("type"));
-        let held = invoic.validate(&stream(ORDERS)).expect("validates");
+        assert!(
+            bound
+                .validate(&stream(ORDERS))
+                .expect("a Stream in memory should be judged")
+                .valid
+        );
+        let invoic =
+            Edifact::of(MessageType::parse("INVOIC").expect("the message type should read"));
+        let held = invoic
+            .validate(&stream(ORDERS))
+            .expect("a Stream in memory should be judged");
         assert_eq!(held.issues[0].code, "message-type");
         assert_eq!(held.issues[0].path.as_deref(), Some("message 1"));
-        let d01b = Edifact::of(MessageType::parse("ORDERS:D:01B").expect("type"));
-        let held = d01b.validate(&stream(ORDERS)).expect("validates");
+        let d01b =
+            Edifact::of(MessageType::parse("ORDERS:D:01B").expect("the message type should read"));
+        let held = d01b
+            .validate(&stream(ORDERS))
+            .expect("a Stream in memory should be judged");
         assert!(
             held.issues[0].message.contains("D:96A"),
             "{}",
@@ -271,38 +298,37 @@ LIN+1++X001:SA'QTY+21:2'UNS+S'CNT+2:1'UNT+9+1'UNZ+1+REF001'";
         assert!(
             Edifact::new()
                 .identify(&stream(ORDERS))
-                .expect("identifies")
+                .expect("a Stream in memory should be looked at")
         );
         assert!(
             !Edifact::new()
                 .identify(&stream("<xml/>"))
-                .expect("identifies")
+                .expect("a Stream in memory should be looked at")
         );
         let typed = Stream::new(
             StreamId::new(1),
             b"x".to_vec(),
             Some("application/EDIFACT".into()),
         );
-        assert!(Edifact::new().identify(&typed).expect("identifies"));
+        assert!(
+            Edifact::new()
+                .identify(&typed)
+                .expect("a Stream in memory should be looked at")
+        );
     }
 
     #[test]
     fn the_factory_reads_the_type_off_the_reference() {
         let factory = EdifactFactory;
         assert_eq!(factory.technology(), "edi-edifact");
-        assert_eq!(
-            factory.load("").expect("bare").descriptor().id.0,
-            "edi-edifact"
-        );
-        assert_eq!(
-            factory
-                .load("orders:d:96a")
-                .expect("typed")
-                .descriptor()
-                .id
-                .0,
-            "edi-edifact:ORDERS:D:96A"
-        );
+        let bare = factory
+            .load("")
+            .expect("an empty reference should load the bare contract");
+        assert_eq!(bare.descriptor().id.0, "edi-edifact");
+        let typed = factory
+            .load("orders:d:96a")
+            .expect("a message type in any case should bind");
+        assert_eq!(typed.descriptor().id.0, "edi-edifact:ORDERS:D:96A");
         assert!(factory.load("ORDERS:D").is_err());
     }
 
@@ -314,12 +340,12 @@ LIN+1++X001:SA'QTY+21:2'UNS+S'CNT+2:1'UNT+9+1'UNZ+1+REF001'";
         assert!(EdifactFactory.open(Applies::Both, &[]).is_ok(), "bare");
         let bound = EdifactFactory
             .open(Applies::Receive, &[given("reference", "ORDERS:D:96A")])
-            .expect("bound");
+            .expect("a message type should bind");
         assert!(bound.descriptor().id.0.contains("edi-edifact:ORDERS:D:96A"));
         let refused = EdifactFactory
             .open(Applies::Send, &[given("unheard_of", "x")])
             .err()
-            .expect("an unknown setting is refused");
+            .expect("an unknown setting should be refused");
         assert!(
             refused.message.contains("unheard_of"),
             "{}",
